@@ -5,20 +5,26 @@ sorts them against LHDN (Malaysia) personal tax relief categories, and stores
 everything locally on the device — with an optional online boost from Gemini
 when you have connectivity.
 
-## How it decides where a receipt goes
+## How a receipt gets reviewed
 
-- **Online + Gemini key set**: the photo is sent straight to the Gemini API
-  (from your phone, using your own key — no server in between) with the
-  current relief category list as context. Gemini reads the merchant, date,
-  amount and line items, and proposes every category the receipt could
-  qualify for.
-- **Offline, or no Gemini key set**: Tesseract.js (bundled, runs entirely
-  on-device) extracts text from the photo, and a keyword list matches it
-  against the relief categories. This is cruder — it's flagged
-  "unconfirmed" in the ledger and you fill in merchant/amount yourself.
-- Either way, you get a confirmation screen before anything is saved, with
-  every matched category as a tickbox — leave several ticked and the receipt
-  is filed once per category (same image, separate ledger rows).
+After you pick or take a photo, you choose how to review it:
+
+- **Review with Gemini (AI)** — needs internet and your Gemini key. The
+  photo goes straight to the Gemini API (from your phone, no server in
+  between), which reads the merchant, date, amount and line items and
+  suggests every category the receipt could qualify for.
+- **Review manually** — nothing is read automatically; you type the
+  merchant, date and amount and tick the categories yourself.
+- **Scan text on this device** (smaller link) — Tesseract.js runs fully
+  on-device, then a keyword list suggests categories. Cruder, and works
+  with no signal.
+
+Whichever you choose, the confirmation screen lists the suggested
+categories (untick any that are wrong) and an expandable "Pick other
+categories" list with **every** relief category, so you can add one the AI
+missed. Each ticked category gets its own amount; the total is split evenly
+as a starting point and any amount you type is kept. A receipt saved under
+several categories is stored once per category, sharing the same image.
 
 ## Getting it onto your phone
 
@@ -142,4 +148,3 @@ The app ships with a YA2025 relief category list baked in
   to split a single receipt's *items* across categories (e.g. RM50 of it is
   books, RM30 is sports gear), you'll need to enter those as two manual
   amounts rather than the app parsing individual line totals.
-  

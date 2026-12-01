@@ -37,12 +37,23 @@
   <!-- CAPTURE VIEW -->
   <section id="view-capture" class="view active">
     <div class="capture-card">
-      <p class="capture-hint">Photograph a receipt. It'll be read, matched against the current LHDN relief list, and filed — into every category it qualifies for.</p>
+      <p class="capture-hint">Photograph a receipt, then choose how to review it: read by Gemini AI, or filled in by you. Either way, you can pick the relief categories yourself before saving.</p>
       <label class="capture-drop" for="fileInput">
         <span class="capture-drop-icon">📷</span>
         <span>Tap to take a photo or choose an image</span>
         <input type="file" id="fileInput" accept="image/*" hidden />
       </label>
+
+      <div id="captureChoice" class="capture-choice" hidden>
+        <img id="captureChoiceImg" class="review-img" alt="Selected receipt" />
+        <p class="section-label">How do you want to review this receipt?</p>
+        <button id="chooseGeminiBtn" class="btn-primary">Review with Gemini (AI)</button>
+        <button id="chooseManualBtn" class="btn-ghost">Review manually</button>
+        <button id="chooseOcrBtn" class="btn-link">Scan text on this device instead (offline OCR)</button>
+        <p id="captureChoiceNote" class="settings-note"></p>
+        <button id="chooseCancelBtn" class="btn-link">Cancel — choose a different photo</button>
+      </div>
+
       <div id="captureStatus" class="capture-status" hidden></div>
     </div>
 
@@ -60,7 +71,7 @@
       </div>
       <label class="field-full">Total receipt amount (RM)<input id="reviewAmount" type="number" step="0.01" /></label>
 
-      <p class="section-label">Matched categories — tick all that apply</p>
+      <p id="reviewCatLabel" class="section-label">Relief categories</p>
       <div id="reviewCategories" class="review-categories"></div>
 
       <p id="reviewSourceNote" class="source-note"></p>
@@ -261,5 +272,4 @@
 <script src="offline-engine.js"></script>
 <script src="app.js"></script>
 </body>
-          </html>
-          
+</html>

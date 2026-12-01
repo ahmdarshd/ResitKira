@@ -1,6 +1,6 @@
 // ---------- State ----------
 let activeCategories = DEFAULT_LHDN_CATEGORIES;
-let pendingReview = null; // { imageBlob, merchant, date, amount, matches, sourceText }
+let pendingReview = null; // { imageBlob }
 
 // ---------- Init ----------
 (async function init() {
@@ -23,6 +23,11 @@ function wireEvents() {
   document.getElementById("settingsBtn").addEventListener("click", () => switchView("settings"));
 
   document.getElementById("fileInput").addEventListener("change", onFileSelected);
+  document.getElementById("chooseGeminiBtn").addEventListener("click", reviewWithGemini);
+  document.getElementById("chooseManualBtn").addEventListener("click", reviewManually);
+  document.getElementById("chooseOcrBtn").addEventListener("click", reviewWithOcr);
+  document.getElementById("chooseCancelBtn").addEventListener("click", hideCaptureChoice);
+  document.getElementById("reviewAmount").addEventListener("input", redistributeCategoryAmounts);
 
   document.getElementById("reviewCancel").addEventListener("click", closeReviewModal);
   document.getElementById("reviewSave").addEventListener("click", saveReviewedReceipt);
@@ -97,7 +102,7 @@ async function loadSettingsIntoForm() {
 
 async function loadCategoryCache() {
   const cached = await Db.getSetting("lhdnCategories");
-  activeCategories = cached && cached.length ? cached : DEFAULT_LHDN_CATEGORIES;
+  activeCategories = cached && cached.length ? mergeWithDefaults(cached) : DEFAULT_LHDN_CATEGORIES;
 }
 
 async function refreshLhdnList() {
@@ -111,8 +116,8 @@ async function refreshLhdnList() {
   btn.textContent = "Refreshing…";
   try {
     const data = await refreshLhdnData(url);
-    activeCategories = data.categories;
-    await Db.saveSetting("lhdnCategories", activeCategories);
+    await Db.saveSetting("lhdnCategories", data.categories);
+    activeCategories = mergeWithDefaults(data.categories);
     await Db.saveSetting("lhdnLastRefreshed", new Date().toISOString());
     document.getElementById("refreshedInfo").textContent = `Last refreshed online: ${new Date().toLocaleString()}`;
     alert(`Relief list refreshed: ${activeCategories.length} categories loaded.`);
@@ -124,99 +129,282 @@ async function refreshLhdnList() {
   }
 }
 
+// ---------- Category matching helpers ----------
+function normKey(str) {
+  return String(str || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/**
+ * Finds the category a saved/suggested id or label belongs to, tolerating
+ * small differences (case, underscores, a shortened id like "prs" for
+ * "prs_annuity"). Returns null when nothing matches or the match is
+ * ambiguous, so a receipt is never silently filed under the wrong group.
+ */
+function resolveCategory(idOrLabel) {
+  const k = normKey(idOrLabel);
+  if (!k) return null;
+  const exact = activeCategories.find(c => normKey(c.id) === k) ||
+                activeCategories.find(c => normKey(c.label) === k);
+  if (exact) return exact;
+  if (k.length < 3) return null;
+  const loose = activeCategories.filter(c => {
+    const id = normKey(c.id);
+    const label = normKey(c.label);
+    return id.startsWith(k) || label.startsWith(k) || k.startsWith(id);
+  });
+  return loose.length === 1 ? loose[0] : null;
+}
+
+/** Adds any built-in category missing from a saved/refreshed list (e.g. PRS, added after an older list was saved). */
+function mergeWithDefaults(list) {
+  const out = [...list];
+  for (const d of DEFAULT_LHDN_CATEGORIES) {
+    if (!out.some(c => c.id === d.id)) out.push(d);
+  }
+  return out;
+}
+
+/** Turns Gemini's raw matches into known categories, merging duplicates and reporting ids it couldn't place. */
+function normalizeAiMatches(rawMatches) {
+  const byId = new Map();
+  const unresolved = [];
+  for (const m of rawMatches || []) {
+    const cat = resolveCategory(m.categoryId);
+    if (!cat) { unresolved.push(m.categoryId); continue; }
+    const kw = m.matchedItemText ? [m.matchedItemText] : [];
+    const existing = byId.get(cat.id);
+    if (existing) {
+      existing.confidence = Math.max(existing.confidence || 0, m.confidence || 0);
+      existing.matchedKeywords.push(...kw);
+    } else {
+      byId.set(cat.id, { categoryId: cat.id, label: cat.label, confidence: m.confidence, matchedKeywords: kw });
+    }
+  }
+  return { matches: [...byId.values()], unresolved };
+}
+
 // ---------- Capture flow ----------
+let pendingCaptureFile = null;
+
+function showCaptureStatus(message, isError = false) {
+  const el = document.getElementById("captureStatus");
+  el.hidden = !message;
+  el.textContent = message || "";
+  el.className = "capture-status" + (isError ? " error" : "");
+}
+
+async function geminiAvailability() {
+  if (!navigator.onLine) return { ok: false, reason: "You're offline — Gemini needs an internet connection." };
+  const key = await Db.getSetting("geminiKey");
+  if (!key) return { ok: false, reason: "No Gemini API key set yet — add one in Settings to use AI review." };
+  return { ok: true, reason: "" };
+}
+
 async function onFileSelected(e) {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
 
-  const statusEl = document.getElementById("captureStatus");
-  statusEl.hidden = false;
-  statusEl.className = "capture-status";
+  pendingCaptureFile = file;
+  document.getElementById("captureChoiceImg").src = URL.createObjectURL(file);
+  showCaptureStatus("");
 
+  const av = await geminiAvailability();
+  document.getElementById("chooseGeminiBtn").disabled = !av.ok;
+  document.getElementById("captureChoiceNote").textContent = av.ok ? "" : av.reason + " You can still review manually.";
+  document.getElementById("captureChoice").hidden = false;
+}
+
+function hideCaptureChoice() {
+  document.getElementById("captureChoice").hidden = true;
+  document.getElementById("captureChoiceImg").removeAttribute("src");
+  pendingCaptureFile = null;
+  showCaptureStatus("");
+}
+
+async function reviewWithGemini() {
+  if (!pendingCaptureFile) return;
+  const av = await geminiAvailability();
+  if (!av.ok) { showCaptureStatus(av.reason, true); return; }
+
+  const btn = document.getElementById("chooseGeminiBtn");
+  btn.disabled = true;
+  showCaptureStatus("Reading receipt with Gemini…");
   try {
-    if (navigator.onLine) {
-      const geminiKey = await Db.getSetting("geminiKey");
-      const model = (await Db.getSetting("geminiModel")) || "gemini-2.5-flash";
-      if (geminiKey) {
-        statusEl.textContent = "Reading receipt with Gemini…";
-        const result = await analyzeReceiptWithGemini({ apiKey: geminiKey, model, imageBlob: file, categories: activeCategories });
-        openReviewModal({
-          imageBlob: file,
-          merchant: result.merchant,
-          date: result.date,
-          amount: result.amount,
-          matches: (result.matches || []).map(m => {
-            const cat = activeCategories.find(c => c.id === m.categoryId);
-            return { categoryId: m.categoryId, label: cat ? cat.label : m.categoryId, confidence: m.confidence, matchedKeywords: [m.matchedItemText].filter(Boolean) };
-          }),
-          sourceText: (result.items || []).join(", "),
-          viaGemini: true
-        });
-        statusEl.hidden = true;
-        return;
-      }
-      statusEl.textContent = "Online, but no Gemini key set — using local matching instead.";
-    } else {
-      statusEl.textContent = "Offline — reading receipt locally…";
-    }
-
-    const text = await ocrImage(file);
-    const matches = matchCategoriesOffline(text, activeCategories);
+    const apiKey = await Db.getSetting("geminiKey");
+    const model = (await Db.getSetting("geminiModel")) || "gemini-2.5-flash";
+    const result = await analyzeReceiptWithGemini({ apiKey, model, imageBlob: pendingCaptureFile, categories: activeCategories });
+    const { matches, unresolved } = normalizeAiMatches(result.matches);
+    showCaptureStatus("");
     openReviewModal({
-      imageBlob: file,
+      imageBlob: pendingCaptureFile,
+      merchant: result.merchant,
+      date: result.date,
+      amount: result.amount,
+      matches,
+      unresolved,
+      sourceText: (result.items || []).join(", "),
+      mode: "gemini"
+    });
+  } catch (err) {
+    showCaptureStatus("Gemini couldn't read this receipt: " + err.message + " You can try again or review it manually.", true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function reviewManually() {
+  if (!pendingCaptureFile) return;
+  showCaptureStatus("");
+  openReviewModal({
+    imageBlob: pendingCaptureFile,
+    merchant: "",
+    date: new Date().toISOString().slice(0, 10),
+    amount: null,
+    matches: [],
+    unresolved: [],
+    sourceText: "",
+    mode: "manual"
+  });
+}
+
+async function reviewWithOcr() {
+  if (!pendingCaptureFile) return;
+  showCaptureStatus("Scanning text on this device… this can take a little while.");
+  try {
+    if (typeof Tesseract === "undefined") throw new Error("the on-device OCR library hasn't loaded yet (it needs one online visit to cache)");
+    const text = await ocrImage(pendingCaptureFile);
+    const matches = matchCategoriesOffline(text, activeCategories);
+    showCaptureStatus("");
+    openReviewModal({
+      imageBlob: pendingCaptureFile,
       merchant: "",
       date: new Date().toISOString().slice(0, 10),
       amount: guessAmount(text),
       matches,
+      unresolved: [],
       sourceText: text.slice(0, 500),
-      viaGemini: false
+      mode: "ocr"
     });
-    statusEl.hidden = true;
   } catch (err) {
-    statusEl.textContent = "Couldn't process this receipt: " + err.message;
-    statusEl.className = "capture-status error";
+    showCaptureStatus("Couldn't scan this receipt: " + err.message + ". You can review it manually instead.", true);
   }
 }
 
-function openReviewModal({ imageBlob, merchant, date, amount, matches, sourceText, viaGemini }) {
-  pendingReview = { imageBlob, matches };
+// ---------- Review modal ----------
+function openReviewModal({ imageBlob, merchant, date, amount, matches, unresolved = [], sourceText, mode }) {
+  pendingReview = { imageBlob };
   document.getElementById("reviewImg").src = URL.createObjectURL(imageBlob);
   document.getElementById("reviewMerchant").value = merchant || "";
   document.getElementById("reviewDate").value = date || new Date().toISOString().slice(0, 10);
   document.getElementById("reviewAmount").value = amount ?? "";
 
-  const wrap = document.getElementById("reviewCategories");
-  wrap.innerHTML = "";
-  if (!matches.length) {
-    wrap.innerHTML = `<p class="empty-note">No LHDN category matched automatically. You can still save it as uncategorized, or check the receipt manually.</p>`;
-  }
-  const splitDefault = (amount && matches.length) ? (amount / matches.length).toFixed(2) : "";
-  matches.forEach((m, i) => {
-    const row = document.createElement("label");
-    row.className = "cat-option";
-    row.innerHTML = `
-      <input type="checkbox" data-idx="${i}" checked />
-      <span class="cat-option-label">
-        <span>${m.label}</span>
-        <span class="conf">${Math.round((m.confidence || 0) * 100)}% match${m.matchedKeywords && m.matchedKeywords.length ? " — " + escapeHtml(m.matchedKeywords[0]) : ""}</span>
-      </span>
-      <input type="number" step="0.01" class="cat-amount" data-idx="${i}" value="${splitDefault}" placeholder="RM" />
-    `;
-    wrap.appendChild(row);
-  });
-  if (matches.length > 1) {
-    const hint = document.createElement("p");
-    hint.className = "source-note";
-    hint.textContent = "Multiple categories matched — the amount is split evenly as a starting point. Edit each field to reflect what was actually spent per category.";
-    wrap.appendChild(hint);
-  }
+  renderReviewCategories(matches, mode);
 
-  document.getElementById("reviewSourceNote").textContent = viaGemini
-    ? "Read via Gemini."
-    : `Read via on-device OCR — unconfirmed. ${sourceText ? "Detected text: " + sourceText.slice(0, 150) + "…" : ""}`;
+  let note = "";
+  if (mode === "gemini") note = "Read by Gemini. AI can get categories wrong — untick any that don't fit, or open “Pick other categories” to add one it missed.";
+  else if (mode === "ocr") note = `Read by on-device OCR (unconfirmed). ${sourceText ? "Detected text: " + sourceText.slice(0, 150) + "…" : ""}`;
+  else note = "Manual review — nothing was read automatically. Fill in the details and tick the categories yourself.";
+  if (unresolved.length) note += ` Gemini also suggested a category the app doesn't recognise (${unresolved.join(", ")}) — pick it manually if it applies.`;
+  document.getElementById("reviewSourceNote").textContent = note;
 
   document.getElementById("reviewModal").hidden = false;
+}
+
+function buildCategoryRow(cat, match, checked) {
+  const row = document.createElement("div");
+  row.className = "cat-option cat-pick" + (checked ? " on" : "");
+  row.dataset.catId = cat.id;
+  row.dataset.catLabel = cat.label;
+  row.dataset.confidence = match && match.confidence != null ? String(match.confidence) : "";
+  row.dataset.keywords = JSON.stringify(match ? match.matchedKeywords || [] : []);
+
+  let sub = "";
+  if (match) {
+    const kw = match.matchedKeywords && match.matchedKeywords.length ? " — " + escapeHtml(match.matchedKeywords[0]) : "";
+    sub = `${Math.round((match.confidence || 0) * 100)}% match${kw}`;
+  } else if (cat.cap) {
+    sub = `cap RM${Number(cat.cap).toLocaleString("en-MY")}`;
+  }
+
+  row.innerHTML = `
+    <label class="cat-option-main">
+      <input type="checkbox" class="cat-check" ${checked ? "checked" : ""} />
+      <span class="cat-option-label">
+        <span>${escapeHtml(cat.label)}</span>
+        <span class="conf">${sub}</span>
+      </span>
+    </label>
+    <input type="number" step="0.01" class="cat-amount" placeholder="RM" />
+  `;
+
+  const check = row.querySelector(".cat-check");
+  const amountInput = row.querySelector(".cat-amount");
+  check.addEventListener("change", () => {
+    row.classList.toggle("on", check.checked);
+    amountInput.dataset.edited = "false";
+    if (!check.checked) amountInput.value = "";
+    redistributeCategoryAmounts();
+  });
+  amountInput.addEventListener("input", () => { amountInput.dataset.edited = "true"; });
+  return row;
+}
+
+function renderReviewCategories(matches, mode) {
+  const wrap = document.getElementById("reviewCategories");
+  const label = document.getElementById("reviewCatLabel");
+  wrap.innerHTML = "";
+
+  const matchById = new Map(matches.map(m => [m.categoryId, m]));
+  const suggested = [...matches]
+    .sort((a, b) => (b.confidence || 0) - (a.confidence || 0))
+    .map(m => activeCategories.find(c => c.id === m.categoryId))
+    .filter(Boolean);
+  const others = activeCategories.filter(c => !matchById.has(c.id));
+
+  if (suggested.length) {
+    label.textContent = "Suggested categories — untick any that are wrong";
+    suggested.forEach(c => wrap.appendChild(buildCategoryRow(c, matchById.get(c.id), true)));
+    const details = document.createElement("details");
+    details.className = "other-cats";
+    details.innerHTML = "<summary>Not right? Pick other categories</summary>";
+    others.forEach(c => details.appendChild(buildCategoryRow(c, null, false)));
+    wrap.appendChild(details);
+  } else {
+    label.textContent = mode === "manual"
+      ? "Tick the relief categories this receipt qualifies for"
+      : "No category matched automatically — tick any that apply";
+    others.forEach(c => wrap.appendChild(buildCategoryRow(c, null, false)));
+  }
+  redistributeCategoryAmounts();
+}
+
+/**
+ * Splits the receipt total evenly across ticked categories as a starting
+ * point. Any category amount the person typed in by hand is left alone, and
+ * the remaining total is shared among the rest (to the cent).
+ */
+function redistributeCategoryAmounts() {
+  const total = parseFloat(document.getElementById("reviewAmount").value);
+  if (isNaN(total)) return;
+  const rows = [...document.querySelectorAll("#reviewCategories .cat-pick.on")];
+  if (!rows.length) return;
+
+  const isEdited = (row) => row.querySelector(".cat-amount").dataset.edited === "true";
+  const editedRows = rows.filter(isEdited);
+  const autoRows = rows.filter(r => !isEdited(r));
+  if (!autoRows.length) return;
+
+  const editedCents = editedRows.reduce((s, r) => s + Math.round((parseFloat(r.querySelector(".cat-amount").value) || 0) * 100), 0);
+  const remainingCents = Math.max(0, Math.round(total * 100) - editedCents);
+  const base = Math.floor(remainingCents / autoRows.length);
+  let extra = remainingCents - base * autoRows.length;
+
+  autoRows.forEach(r => {
+    const cents = base + (extra > 0 ? 1 : 0);
+    if (extra > 0) extra--;
+    r.querySelector(".cat-amount").value = (cents / 100).toFixed(2);
+  });
 }
 
 function closeReviewModal() {
@@ -231,12 +419,24 @@ async function saveReviewedReceipt() {
   const amountRaw = document.getElementById("reviewAmount").value;
   const totalAmount = amountRaw ? parseFloat(amountRaw) : null;
 
-  const checkedRows = [...document.querySelectorAll("#reviewCategories input[type=checkbox]:checked")];
-  const checked = checkedRows.map(cb => {
-    const idx = parseInt(cb.dataset.idx, 10);
-    const amountInput = document.querySelector(`#reviewCategories input.cat-amount[data-idx="${idx}"]`);
-    const catAmount = amountInput && amountInput.value ? parseFloat(amountInput.value) : totalAmount;
-    return { ...pendingReview.matches[idx], amount: catAmount };
+  const rows = [...document.querySelectorAll("#reviewCategories .cat-pick.on")];
+  if (!rows.length) {
+    const ok = confirm("No category is ticked. Save this receipt as Uncategorized? It won't count toward any relief.");
+    if (!ok) return;
+  }
+
+  const checked = rows.map(row => {
+    const amountInput = row.querySelector(".cat-amount");
+    const catAmount = amountInput.value !== "" ? parseFloat(amountInput.value) : totalAmount;
+    let keywords = [];
+    try { keywords = JSON.parse(row.dataset.keywords || "[]"); } catch (e) { /* ignore */ }
+    return {
+      categoryId: row.dataset.catId,
+      label: row.dataset.catLabel,
+      confidence: row.dataset.confidence === "" ? null : parseFloat(row.dataset.confidence),
+      matchedKeywords: keywords,
+      amount: catAmount
+    };
   });
 
   const year = date ? new Date(date).getFullYear() : new Date().getFullYear();
@@ -252,6 +452,7 @@ async function saveReviewedReceipt() {
   });
 
   closeReviewModal();
+  hideCaptureChoice();
   switchView("ledger");
 }
 
@@ -272,10 +473,12 @@ async function renderLedger() {
   const byCategory = new Map();
   for (const cat of activeCategories) byCategory.set(cat.id, { cat, receipts: [] });
   for (const r of filtered) {
-    if (!byCategory.has(r.categoryId)) {
-      byCategory.set(r.categoryId, { cat: { id: r.categoryId, label: r.categoryLabel || r.categoryId, cap: null, capNote: "" }, receipts: [] });
+    const known = resolveCategory(r.categoryId) || resolveCategory(r.categoryLabel);
+    const key = known ? known.id : r.categoryId;
+    if (!byCategory.has(key)) {
+      byCategory.set(key, { cat: { id: key, label: r.categoryLabel || r.categoryId, cap: null, capNote: "" }, receipts: [] });
     }
-    byCategory.get(r.categoryId).receipts.push(r);
+    byCategory.get(key).receipts.push(r);
   }
 
   const list = document.getElementById("ledgerList");
@@ -795,8 +998,10 @@ async function computeEffectiveReliefTotal(year) {
   const byCategory = new Map();
   for (const cat of activeCategories) byCategory.set(cat.id, { cap: cat.cap, total: 0 });
   for (const r of filtered) {
-    if (!byCategory.has(r.categoryId)) byCategory.set(r.categoryId, { cap: null, total: 0 });
-    byCategory.get(r.categoryId).total += (r.amount || 0);
+    const known = resolveCategory(r.categoryId) || resolveCategory(r.categoryLabel);
+    const key = known ? known.id : r.categoryId;
+    if (!byCategory.has(key)) byCategory.set(key, { cap: null, total: 0 });
+    byCategory.get(key).total += (r.amount || 0);
   }
   let sum = 0;
   for (const { cap, total } of byCategory.values()) {

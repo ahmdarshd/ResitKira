@@ -1,4 +1,4 @@
-const CACHE_NAME = "resitkira-v12";
+const CACHE_NAME = "resitkira-v13";
 const APP_SHELL = [
   "./",
   "./index.html",

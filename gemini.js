@@ -29,7 +29,7 @@ function buildPrompt(categories) {
 Read the receipt image and:
 1. Identify the merchant name, the transaction date (YYYY-MM-DD), and the total amount paid (RM, numeric).
 2. List the individual line items you can read.
-3. Decide which of the following relief categories this receipt's items qualify for. IMPORTANT: a single receipt very often qualifies for MORE THAN ONE category at once whenever it has mixed items — you must check every line item against every category and include ONE ENTRY IN "matches" PER QUALIFYING CATEGORY, not just the single best match. Do not stop after finding the first category that fits. Only pick categories that plausibly apply under Malaysian LHDN rules — do not force a match for items that don't fit any category.
+3. Decide which of the following relief categories this receipt's items qualify for. IMPORTANT: a single receipt very often qualifies for MORE THAN ONE category at once whenever it has mixed items — you must check every line item against every category and include ONE ENTRY IN "matches" PER QUALIFYING CATEGORY, not just the single best match. Do not stop after finding the first category that fits. Only pick categories that plausibly apply under Malaysian LHDN rules — do not force a match for items that don't fit any category. In "categoryId", copy the exact id string from the list below (for example "prs_annuity", not "PRS").
 
 Categories:
 ${catLines}
